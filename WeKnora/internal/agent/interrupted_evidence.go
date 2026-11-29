@@ -485,6 +485,12 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 		if len(d.conclusions) == 0 {
 			d.alignInterruptedReceiptReadings(focused)
 		}
+		d.focusInterruptedReceiptFacts()
+		if len(d.conclusions) == 0 {
+			if sentence := d.receiptPassageConclusion(interruptedPassageEvidence(d.facts)); sentence != "" {
+				d.conclusions = []string{sentence}
+			}
+		}
 		return sourceCitationTag.ReplaceAllString(d.renderFallback(terminalEmpty), "")
 	}
 	var notes []string
@@ -535,6 +541,41 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 		return strings.Join([]string{end, scope, status}, " ")
 	}
 	return strings.Join(append(notes, end), "\n\n")
+}
+
+func interruptedPassageEvidence(facts []terminalCoverageFact) []coverageEvidence {
+	var passages []coverageEvidence
+	for _, fact := range facts {
+		if !interruptedStructuredFact(fact.Evidence) {
+			passages = append(passages, fact.Evidence)
+		}
+	}
+	return passages
+}
+
+func interruptedStructuredFact(item coverageEvidence) bool {
+	return item.SourceDomain == "structured" || item.Kind == "cell" || item.Kind == "last_valid" || item.Kind == "derived" || item.Kind == "gap"
+}
+
+func (d *terminalCoverageDelivery) focusInterruptedReceiptFacts() {
+	passages := interruptedPassageEvidence(d.facts)
+	if len(passages) <= terminalReceiptPassageLimit {
+		return
+	}
+	var structured []coverageEvidence
+	for _, fact := range d.facts {
+		if interruptedStructuredFact(fact.Evidence) {
+			structured = append(structured, fact.Evidence)
+		}
+	}
+	focused := terminalFocusDocumentPassages("", nil, structured, passages)
+	kept := map[string]bool{}
+	for _, item := range focused {
+		kept[terminalCoverageFactKey(item)] = true
+	}
+	d.facts = slices.DeleteFunc(d.facts, func(fact terminalCoverageFact) bool {
+		return !interruptedStructuredFact(fact.Evidence) && !kept[terminalCoverageFactKey(fact.Evidence)]
+	})
 }
 
 func (d *terminalCoverageDelivery) alignInterruptedReceiptReadings(focused map[string]bool) {

@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -137,7 +139,7 @@ func documentReceiptObservations(call types.ToolCall, reads []types.ToolCall) []
 			}
 			text := strings.TrimSpace(documentSourceProse(line))
 			numeric := maskCitedPageLocator(documentNumericProse(line), chunk.evidence.Page)
-			if !documentReceiptHasReading(numeric) || !strings.ContainsFunc(text, unicode.IsLetter) {
+			if documentReceiptNoiseLine(text) || !documentReceiptHasReading(numeric) || !strings.ContainsFunc(text, unicode.IsLetter) {
 				continue
 			}
 			item := chunk.evidence
@@ -193,6 +195,67 @@ func documentReceiptObservations(call types.ToolCall, reads []types.ToolCall) []
 		}
 	}
 	return result
+}
+
+// A stored page can include chart chrome and image-file captions beside the
+// sentence that actually states a reading. Keep the sentence and a labeled
+// measurement. Drop separator grids and path-shaped asset captions by shape,
+// without naming a source, a question, or a value.
+func documentReceiptNoiseLine(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return true
+	}
+	if documentReceiptAssetPath.MatchString(text) {
+		return true
+	}
+	return documentReceiptSeparatorDump(text)
+}
+
+var documentReceiptAssetPath = regexp.MustCompile(`(?:^|[\s·:：,，;；()（）\[\]"'“”])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{2,5}\b`)
+
+func documentReceiptSeparatorDump(text string) bool {
+	pipes := strings.Count(text, "|") + strings.Count(text, "｜")
+	if pipes >= 3 {
+		return true
+	}
+	split := strings.FieldsFunc(text, func(r rune) bool { return r == '|' || r == '｜' || r == '\t' })
+	if pipes >= 2 && len(split) >= 4 && documentReceiptMostlyTicks(split) {
+		return true
+	}
+	fields := strings.Fields(text)
+	return len(fields) >= 8 && documentReceiptMostlyTicks(fields)
+}
+
+func documentReceiptMostlyTicks(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	ticks := 0
+	for _, field := range fields {
+		if documentReceiptTick(field) {
+			ticks++
+		}
+	}
+	return ticks*5 >= len(fields)*4
+}
+
+func documentReceiptTick(field string) bool {
+	field = strings.Trim(field, "()（）[]【】*%％·,，:：")
+	if field == "" {
+		return false
+	}
+	if documentTableNumber.MatchString(field) || coverageAnalysisDay(field) {
+		return true
+	}
+	trimmed := strings.TrimRight(field, "月年日")
+	if trimmed != field && trimmed != "" && documentTableNumber.MatchString(trimmed) {
+		return true
+	}
+	if utf8.RuneCountInString(field) > 16 || strings.ContainsFunc(field, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+		return false
+	}
+	return proseNumber.MatchString(field)
 }
 
 func documentReceiptHasReading(text string) bool {

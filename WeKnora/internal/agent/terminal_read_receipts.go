@@ -2,11 +2,20 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
+)
+
+const (
+	terminalReceiptPassageLimit = 5
+	terminalReceiptPassageRunes = 1200
+	terminalReceiptExcerptRunes = 160
 )
 
 // The live ledger and interrupted history both check native execution before
@@ -162,6 +171,15 @@ func (e *AgentEngine) terminalReadReceiptPublication(ctx context.Context, state 
 		}
 		documentReadings = nil
 	}
+	// A long page dump is not a better answer than the last draft. A short
+	// structured reading still wins, so a date or verdict without its value
+	// is not published over the receipt.
+	if terminalPassageDump(documentReadings) {
+		if kept := e.terminalUncheckedDraft(ctx, state, failure); kept != "" {
+			return terminalCoveragePublication{answer: kept, partial: true, notice: kept}
+		}
+	}
+	documentReadings = terminalFocusDocumentPassages(e.turnReview.Query, delivery.requested, readings, documentReadings)
 	delivery.facts = nil
 	var seen []coverageEvidence
 	add := func(fact terminalCoverageFact) {
@@ -232,6 +250,11 @@ func (e *AgentEngine) terminalReadReceiptPublication(ctx context.Context, state 
 			}
 		}
 	}
+	if len(delivery.conclusions) == 0 && !missingSide {
+		if sentence := delivery.receiptPassageConclusion(documentReadings); sentence != "" {
+			delivery.conclusions = []string{sentence}
+		}
+	}
 	if len(delivery.conclusions) > 0 || failure == terminalSourceChanged {
 		delivery.comparisonGap = ""
 	} else if delivery.comparisonGap != "" && terminalReceiptsHaveMultipleValueSources(delivery.facts) {
@@ -299,6 +322,266 @@ func terminalReceiptsHaveMultipleValueSources(facts []terminalCoverageFact) bool
 	return false
 }
 
+func (e *AgentEngine) terminalUncheckedDraft(ctx context.Context, state *types.AgentState, failure terminalFailure) string {
+	if !terminalReadReceiptsAnswerEnabled() || e == nil || state == nil || failure == terminalNoFailure ||
+		failure == terminalSourceChanged || failure == terminalInterrupted {
+		return ""
+	}
+	decision := e.turnReview.Last
+	if decision.Disposition == candidateNumericFailure || decision.ReasonCode == "numeric_tokens_unmatched" {
+		if len(decision.Unsupported) == 0 || !terminalTokensInReceipts(state, decision.Unsupported) {
+			return ""
+		}
+	}
+	draft := strings.TrimSpace(stripCoverageAnswer(decision.Candidate))
+	if terminalCandidateFallback(draft) || types.HasAgentAnswerMarkup(draft) {
+		return ""
+	}
+	unsupported := decision.Unsupported
+	if len(unsupported) == 0 && proseNumber.MatchString(draft) {
+		evidence := e.answerNumericEvidenceInScope(ctx, draft, state.RoundSteps, e.turnReview.Conversation)
+		unsupported = ungroundedStructuredNumbers(draft, evidence, state.RoundSteps)
+	}
+	if len(unsupported) > 0 && !terminalTokensInReceipts(state, unsupported) {
+		return ""
+	}
+	if decision.Disposition != "" && decision.Disposition != candidateAccepted {
+		note := "部分出处未逐条核对。"
+		if !strings.HasPrefix(types.LanguageFromContextOrDefault(ctx), "zh") {
+			note = "Some citations were not checked line by line."
+		}
+		if !strings.Contains(draft, note) {
+			draft += "\n\n" + note
+		}
+	}
+	return draft
+}
+
+func terminalTokensInReceipts(state *types.AgentState, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	var blob strings.Builder
+	if state != nil {
+		for _, step := range state.RoundSteps {
+			for _, call := range step.ToolCalls {
+				if call.Result == nil {
+					continue
+				}
+				raw, err := json.Marshal(call.Result.Data)
+				if err != nil {
+					continue
+				}
+				blob.Write(raw)
+			}
+		}
+	}
+	text := blob.String()
+	for _, token := range tokens {
+		if strings.TrimSpace(token) == "" || !strings.Contains(text, token) {
+			return false
+		}
+	}
+	return true
+}
+
+func terminalPassageDump(passages []coverageEvidence) bool {
+	prose, runes := 0, 0
+	seen := map[string]bool{}
+	for _, item := range passages {
+		if terminalPassageLabeledValue(item) {
+			continue
+		}
+		key := strings.TrimSpace(fmt.Sprint(item.Raw))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		prose++
+		runes += utf8.RuneCountInString(key)
+	}
+	return prose > terminalReceiptPassageLimit || runes > terminalReceiptPassageRunes
+}
+
+func terminalFocusDocumentPassages(question string, targets []taskCoverageTarget, structured, passages []coverageEvidence) []coverageEvidence {
+	if len(passages) == 0 {
+		return nil
+	}
+	type scored struct {
+		item    coverageEvidence
+		score   int
+		index   int
+		labeled bool
+		matched bool
+	}
+	seen := map[string]bool{}
+	var rows []scored
+	for i, item := range passages {
+		key := strings.Join(strings.Fields(strings.TrimSpace(fmt.Sprint(item.Raw))), " ")
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		labeled := terminalPassageLabeledValue(item)
+		rows = append(rows, scored{
+			item: item, score: terminalPassageScore(question, targets, structured, item), index: i,
+			labeled: labeled, matched: labeled && terminalPassageMatchesReading(question, targets, structured, item),
+		})
+	}
+	slices.SortStableFunc(rows, func(a, b scored) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return a.index - b.index
+	})
+	var chosen []coverageEvidence
+	runes, prose := 0, 0
+	for _, row := range rows {
+		if row.matched {
+			chosen = append(chosen, row.item)
+			continue
+		}
+		if prose >= terminalReceiptPassageLimit {
+			continue
+		}
+		size := utf8.RuneCountInString(terminalReceiptExcerpt(fmt.Sprint(row.item.Raw)))
+		if runes > 0 && runes+size > terminalReceiptPassageRunes {
+			continue
+		}
+		chosen = append(chosen, row.item)
+		prose++
+		runes += size
+	}
+	return chosen
+}
+
+func terminalPassageLabeledValue(item coverageEvidence) bool {
+	if strings.TrimSpace(item.Metric) == "" {
+		return false
+	}
+	if _, numeric := coverageComparisonNumber(item); numeric {
+		return true
+	}
+	return documentTableNumber.MatchString(strings.TrimSpace(item.ReportedValue))
+}
+
+func terminalPassageMatchesReading(question string, targets []taskCoverageTarget, structured []coverageEvidence, item coverageEvidence) bool {
+	metric := strings.TrimSpace(item.Metric)
+	if metric == "" {
+		return false
+	}
+	if utf8.RuneCountInString(metric) >= 2 && strings.Contains(question, metric) {
+		return true
+	}
+	for _, target := range targets {
+		if target.Metric != "" && target.Metric == metric {
+			return true
+		}
+	}
+	for _, other := range structured {
+		if strings.TrimSpace(other.Metric) == metric && comparisonPhysicalSource(other) != comparisonPhysicalSource(item) {
+			return true
+		}
+	}
+	return false
+}
+
+func terminalPassageScore(question string, targets []taskCoverageTarget, structured []coverageEvidence, item coverageEvidence) int {
+	score := 0
+	if terminalPassageMatchesReading(question, targets, structured, item) {
+		score += 8
+	}
+	sheet := strings.TrimSpace(item.Sheet)
+	if sheet != "" && (strings.Contains(question, sheet) || slices.ContainsFunc(targets, func(target taskCoverageTarget) bool {
+		return target.Table != "" && target.Table == sheet
+	})) {
+		score += 4
+	}
+	if item.Date != "" && strings.Contains(question, item.Date) {
+		score += 2
+	}
+	if terminalPassageLabeledValue(item) {
+		score += 2
+	}
+	questionTokens := terminalPassageTokens(question)
+	overlap := 0
+	for token := range terminalPassageTokens(item.Metric + " " + item.Sheet + " " + fmt.Sprint(item.Raw)) {
+		if questionTokens[token] {
+			overlap++
+		}
+	}
+	if overlap > 6 {
+		overlap = 6
+	}
+	return score + overlap
+}
+
+func terminalPassageTokens(text string) map[string]bool {
+	tokens := map[string]bool{}
+	var current []rune
+	flush := func() {
+		if len(current) >= 2 {
+			tokens[string(current)] = true
+		}
+		current = current[:0]
+	}
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			current = append(current, r)
+			continue
+		}
+		flush()
+	}
+	flush()
+	return tokens
+}
+
+func (d terminalCoverageDelivery) receiptPassageConclusion(items []coverageEvidence) string {
+	var parts []string
+	for _, item := range items {
+		if len(parts) == 3 {
+			break
+		}
+		location := terminalEvidenceText(d.fallbackSourceTitle(item))
+		if location == "" {
+			continue
+		}
+		if item.Page > 0 {
+			location += fmt.Sprintf(d.text("第 %d 页", " page %d"), item.Page)
+		}
+		reading := ""
+		if terminalPassageLabeledValue(item) {
+			reading = strings.TrimSpace(item.Metric + " " + d.observedValue(item))
+		}
+		if reading == "" {
+			if text, ok := item.Raw.(string); ok {
+				reading = terminalReceiptClip(text, 80)
+			}
+		}
+		if reading == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf(d.text("%s（%s）", "%s (%s)"), reading, location))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return d.text("已读到的内容包括"+strings.Join(parts, "；")+"。", "The readings include "+strings.Join(parts, "; ")+".")
+}
+
+func terminalReceiptExcerpt(text string) string {
+	return terminalReceiptClip(text, terminalReceiptExcerptRunes)
+}
+
+func terminalReceiptClip(text string, limit int) string {
+	text = strings.TrimSpace(strings.Join(strings.Fields(text), " "))
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "…"
+}
+
 func (d terminalCoverageDelivery) documentReceiptFinding(item coverageEvidence) string {
 	location := terminalEvidenceText(d.fallbackSourceTitle(item))
 	if location == "" {
@@ -314,7 +597,7 @@ func (d terminalCoverageDelivery) documentReceiptFinding(item coverageEvidence) 
 		location += d.text("的图片描述", " image description")
 	}
 	if excerpt, ok := item.Raw.(string); ok && excerpt != "" && !documentTableNumber.MatchString(excerpt) {
-		return fmt.Sprintf(d.text("“%s”（%s）。", "“%s” (%s)."), terminalEvidenceText(excerpt), location)
+		return fmt.Sprintf(d.text("“%s”（%s）。", "“%s” (%s)."), terminalEvidenceText(terminalReceiptExcerpt(excerpt)), location)
 	}
 	label := terminalCoverageLabel(coverageEvidence{Sheet: item.Sheet, Metric: item.Metric})
 	period := terminalEvidenceText(firstNonEmptyAgent(item.Date, terminalCoveragePeriod(item.PeriodFrom, item.PeriodTo, item.Period)))
