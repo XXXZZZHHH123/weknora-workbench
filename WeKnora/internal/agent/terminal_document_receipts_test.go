@@ -35,13 +35,15 @@ func setAf8DocumentReceiptFlags(t *testing.T) {
 func TestAf8DocumentReceiptFindingsUseNativeCurrentReadSnapshots(t *testing.T) {
 	setAf8DocumentReceiptFlags(t)
 	ref := "resource://" + strings.Repeat("Q", types.ResourceHandleLength)
-	doc := &types.Knowledge{ID: "manual", KnowledgeBaseID: "library", TenantID: 7,
+	// The shared chunk repository only returns rows for this document id.
+	// A parser page boundary is what a physical read uses; a locator alone is not a page.
+	doc := &types.Knowledge{ID: "contract-document", KnowledgeBaseID: "library", TenantID: 7,
 		Title: "Measurement handbook", FileType: "pdf", ParseStatus: types.ParseStatusCompleted,
 		Metadata: types.JSON(`{"_content_processing_v1":{"source_hash":"file-version"}}`), FileHash: "file-version"}
 	chunk := &types.Chunk{ID: "chapter", KnowledgeID: doc.ID, KnowledgeBaseID: doc.KnowledgeBaseID, TenantID: doc.TenantID,
-		Content:   "Ceiling: 97.2 units.\n\n![Measurement chart](" + ref + ")",
+		Content:   "<!-- Slide number: 9 -->\nCeiling: 97.2 units.\n\n![Measurement chart](" + ref + ")",
 		ChunkType: types.ChunkTypeText, IsEnabled: true, ContentRevision: 4,
-		SourceLocators: types.SourceLocators{{Type: types.SourceLocatorPDF, Page: 9, SourceHash: doc.FileHash}}}
+		SourceLocators: types.SourceLocators{{Type: types.SourceLocatorPDF, Page: 9, Mapping: "exact", SourceHash: doc.FileHash}}}
 	targets := types.SearchTargets{{Type: types.SearchTargetTypeKnowledgeBase, KnowledgeBaseID: doc.KnowledgeBaseID, TenantID: doc.TenantID}}
 	reader := agenttools.NewReadDocumentTool(&plannedDocumentKnowledge{document: doc},
 		&citationContractChunkService{repo: &citationContractChunkRepository{rows: []*types.Chunk{chunk}}}, targets).
