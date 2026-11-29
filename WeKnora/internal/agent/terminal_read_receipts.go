@@ -17,6 +17,7 @@ const (
 	terminalReceiptPassageLimit = 5
 	terminalReceiptPassageRunes = 1200
 	terminalReceiptExcerptRunes = 160
+	terminalReceiptTableRunes   = 800
 )
 
 // The live ledger and interrupted history both check native execution before
@@ -177,7 +178,9 @@ func (e *AgentEngine) terminalReadReceiptPublication(ctx context.Context, state 
 	// omits them does not replace that short reading.
 	if draft := e.terminalUncheckedDraft(ctx, state, failure); draft != "" &&
 		!slices.ContainsFunc(readings, terminalStructuredShortReading) && stateReadDocument(state) {
-		if sentence := delivery.receiptAnswerSentence(terminalSupplementReadings(e.turnReview.Query, delivery.requested, readings, documentReadings, draft)); sentence != "" {
+		// Document lines stay out of a draft. Only a structured scalar that
+		// the draft itself does not already state can be added.
+		if sentence := delivery.receiptAnswerSentence(terminalStructuredSupplements(readings, draft)); sentence != "" {
 			draft += "\n\n" + sentence
 		}
 		return terminalCoveragePublication{answer: draft, partial: true, notice: draft}
@@ -466,25 +469,38 @@ func terminalFocusDocumentPassages(question string, targets []taskCoverageTarget
 	return chosen
 }
 
-func terminalSupplementReadings(question string, targets []taskCoverageTarget, structured, passages []coverageEvidence, draft string) []coverageEvidence {
-	focused := terminalFocusDocumentPassages(question, targets, structured, passages)
-	for _, item := range focused {
-		if item.Metric == "" && !terminalPassageLabeledValue(item) {
+func terminalStructuredSupplements(readings []coverageEvidence, draft string) []coverageEvidence {
+	var extra []coverageEvidence
+	for _, item := range readings {
+		value, ok := terminalExplicitScalar(item)
+		if !ok || strings.Contains(draft, value) {
 			continue
 		}
-		if terminalPassageScore(question, targets, structured, item) <= 0 {
-			continue
+		extra = append(extra, item)
+		if len(extra) == 2 {
+			break
 		}
-		value := strings.TrimSpace(item.ReportedValue)
-		if value == "" {
-			value = strings.TrimSpace(fmt.Sprint(item.Raw))
-		}
-		if value != "" && strings.Contains(draft, value) {
-			continue
-		}
-		return []coverageEvidence{item}
 	}
-	return nil
+	return extra
+}
+
+func terminalExplicitScalar(item coverageEvidence) (string, bool) {
+	if item.Kind != "cell" && item.Kind != "last_valid" && item.Extremum == "" {
+		return "", false
+	}
+	value := strings.TrimSpace(item.ReportedValue)
+	if value == "" {
+		if text, ok := item.Raw.(string); ok {
+			value = strings.TrimSpace(text)
+		}
+	}
+	if value == "" || strings.ContainsAny(value, "|\n") || utf8.RuneCountInString(value) > 24 {
+		return "", false
+	}
+	if _, numeric := coverageComparisonNumber(item); !numeric && !documentTableNumber.MatchString(value) {
+		return "", false
+	}
+	return value, true
 }
 
 func terminalPassageLabeledValue(item coverageEvidence) bool {
@@ -525,20 +541,14 @@ func terminalPassageScore(question string, targets []taskCoverageTarget, structu
 		from, to, _ := coverageTargetDateRange(target)
 		subject += " " + from + " " + to
 	}
-	subjectTokens := terminalSubjectTokens(subject)
-	lineTokens := terminalSubjectTokens(item.Metric + " " + item.Sheet + " " + fmt.Sprint(item.Raw))
-	overlap := 0
-	for token := range lineTokens {
-		if subjectTokens[token] {
-			overlap++
-		}
-	}
-	if overlap > 4 {
-		overlap = 4
-	}
-	score := overlap * 10
-	if terminalPassageMatchesReading(question, targets, structured, item) {
-		score += 20
+	line := item.Metric + " " + item.Sheet + " " + fmt.Sprint(item.Raw)
+	best := terminalLongestSharedSpan(subject, line)
+	// A longer shared name outranks a short frequent word from the same question.
+	score := best * 8
+	if metric := strings.TrimSpace(item.Metric); utf8.RuneCountInString(metric) >= 3 && strings.Contains(question, metric) {
+		score += utf8.RuneCountInString(metric) * 6
+	} else if terminalPassageMatchesReading(question, targets, structured, item) {
+		score += 4
 	}
 	if item.Date != "" && (strings.Contains(question, item.Date) || slices.ContainsFunc(targets, func(target taskCoverageTarget) bool {
 		from, to, _ := coverageTargetDateRange(target)
@@ -546,110 +556,111 @@ func terminalPassageScore(question string, targets []taskCoverageTarget, structu
 	})) {
 		score += 6
 	}
-	if overlap == 0 && !terminalPassageMatchesReading(question, targets, structured, item) {
-		score -= 5
+	if best < 3 && score < 12 {
+		score -= 4
 	}
 	return score
 }
 
-func terminalSubjectTokens(text string) map[string]bool {
-	tokens := map[string]bool{}
-	var han, word []rune
-	flushHan := func() {
-		if len(han) >= 2 {
-			tokens[string(han)] = true
-			for i := 0; i+2 <= len(han); i++ {
-				tokens[string(han[i:i+2])] = true
+func terminalLongestSharedSpan(subject, line string) int {
+	best := 0
+	for _, span := range terminalSubjectSpans(subject) {
+		if strings.Contains(line, span) {
+			if n := utf8.RuneCountInString(span); n > best {
+				best = n
 			}
 		}
-		han = han[:0]
 	}
-	flushWord := func() {
-		if len(word) >= 2 && !terminalDigitsOnly(word) {
-			tokens[strings.ToLower(string(word))] = true
+	return best
+}
+
+func terminalSubjectSpans(text string) []string {
+	var spans []string
+	add := func(run []rune) {
+		if len(run) < 2 {
+			return
 		}
-		word = word[:0]
+		spans = append(spans, string(run))
+		// Short pieces of a longer name stay out. They match too many lines.
+		for size := 3; size < len(run); size++ {
+			for i := 0; i+size <= len(run); i++ {
+				spans = append(spans, string(run[i:i+size]))
+			}
+		}
+	}
+	var han, word []rune
+	flush := func(run *[]rune) {
+		add(*run)
+		*run = (*run)[:0]
 	}
 	for _, r := range text {
 		switch {
 		case unicode.Is(unicode.Han, r):
-			flushWord()
+			flush(&word)
 			han = append(han, r)
 		case unicode.IsLetter(r):
-			flushHan()
-			word = append(word, r)
+			flush(&han)
+			word = append(word, unicode.ToLower(r))
 		default:
-			flushHan()
-			flushWord()
+			flush(&han)
+			flush(&word)
 		}
 	}
-	flushHan()
-	flushWord()
-	return tokens
-}
-
-func terminalDigitsOnly(text []rune) bool {
-	if len(text) == 0 {
-		return true
-	}
-	for _, r := range text {
-		if !unicode.IsDigit(r) {
-			return false
-		}
-	}
-	return true
+	flush(&han)
+	flush(&word)
+	return spans
 }
 
 func (d terminalCoverageDelivery) receiptAnswerSentence(items []coverageEvidence) string {
-	if len(items) == 0 {
-		return ""
-	}
-	item := items[0]
-	for _, candidate := range items {
-		if terminalPassageLabeledValue(candidate) || strings.TrimSpace(candidate.Metric) != "" {
-			item = candidate
-			break
+	for _, item := range items {
+		value, ok := terminalExplicitScalar(item)
+		if !ok {
+			continue
+		}
+		location := terminalEvidenceText(d.fallbackSourceTitle(item))
+		if item.Page > 0 && location != "" {
+			location += fmt.Sprintf(d.text("第 %d 页", " page %d"), item.Page)
+		}
+		metric := strings.TrimSpace(item.Metric)
+		date := strings.TrimSpace(firstNonEmptyAgent(item.Date, item.Period))
+		switch {
+		case d.chinese && metric != "" && date != "" && location != "":
+			return fmt.Sprintf("%s记载，%s的%s为 %s。", location, date, metric, value)
+		case d.chinese && metric != "" && location != "":
+			return fmt.Sprintf("%s记载的%s为 %s。", location, metric, value)
+		case d.chinese && metric != "":
+			return fmt.Sprintf("%s为 %s。", metric, value)
+		case metric != "" && date != "" && location != "":
+			return fmt.Sprintf("%s records %s as %s on %s.", location, metric, value, date)
+		case metric != "" && location != "":
+			return fmt.Sprintf("%s records %s as %s.", location, metric, value)
+		case metric != "":
+			return fmt.Sprintf("%s is %s.", metric, value)
 		}
 	}
-	location := terminalEvidenceText(d.fallbackSourceTitle(item))
-	if location == "" {
-		return ""
-	}
-	if item.Page > 0 {
-		location += fmt.Sprintf(d.text("第 %d 页", " page %d"), item.Page)
-	}
-	metric := strings.TrimSpace(item.Metric)
-	date := strings.TrimSpace(firstNonEmptyAgent(item.Date, item.Period))
-	value := ""
-	if terminalPassageLabeledValue(item) {
-		value = strings.TrimSpace(d.observedValue(item))
-	}
-	if value == "" {
-		if text, ok := item.Raw.(string); ok {
-			value = proseNumber.FindString(text)
+	for _, item := range items {
+		if strings.TrimSpace(fmt.Sprint(item.Raw)) == "" && strings.TrimSpace(item.ReportedValue) == "" {
+			continue
 		}
+		if d.chinese {
+			return "以下是与问题相关的原文记载："
+		}
+		return "The following passages are the relevant source text:"
 	}
-	if value == "" {
-		return ""
-	}
-	switch {
-	case d.chinese && metric != "" && date != "":
-		return fmt.Sprintf("%s记载，%s的%s为 %s。", location, date, metric, value)
-	case d.chinese && metric != "":
-		return fmt.Sprintf("%s记载的%s为 %s。", location, metric, value)
-	case d.chinese:
-		return fmt.Sprintf("%s记载的读数为 %s。", location, value)
-	case metric != "" && date != "":
-		return fmt.Sprintf("%s records %s as %s on %s.", location, metric, value, date)
-	case metric != "":
-		return fmt.Sprintf("%s records %s as %s.", location, metric, value)
-	default:
-		return fmt.Sprintf("%s records %s.", location, value)
-	}
+	return ""
 }
 
 func terminalReceiptExcerpt(text string) string {
-	return terminalReceiptClip(text, terminalReceiptExcerptRunes)
+	limit := terminalReceiptExcerptRunes
+	if documentReceiptDataTableLine(text) {
+		limit = terminalReceiptTableRunes
+	}
+	return terminalReceiptClip(text, limit)
+}
+
+func documentReceiptDataTableLine(text string) bool {
+	pipes := strings.Count(text, "|") + strings.Count(text, "｜")
+	return pipes >= 2 && !documentReceiptSeparatorDump(text)
 }
 
 func terminalReceiptClip(text string, limit int) string {

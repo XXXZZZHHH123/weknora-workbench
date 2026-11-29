@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -139,7 +140,10 @@ func documentReceiptObservations(call types.ToolCall, reads []types.ToolCall) []
 			}
 			text := strings.TrimSpace(documentSourceProse(line))
 			numeric := maskCitedPageLocator(documentNumericProse(line), chunk.evidence.Page)
-			if documentReceiptNoiseLine(text) || !documentReceiptHasReading(numeric) || !strings.ContainsFunc(text, unicode.IsLetter) {
+			if documentReceiptNoiseLine(text) || !documentReceiptHasReading(numeric) {
+				continue
+			}
+			if !strings.ContainsFunc(text, unicode.IsLetter) && !documentReceiptDataTableLine(text) {
 				continue
 			}
 			item := chunk.evidence
@@ -229,15 +233,120 @@ func documentReceiptSeparatorDump(text string) bool {
 	if len(fields) < 2 {
 		return false
 	}
-	// A labeled measurement stays even when the row uses several separators.
-	// Only a tick grid or a separator line without a value is noise.
-	if documentReceiptLabeledRow(fields) {
+	// Most cells on an axis or legend are a monotone integer scale, months,
+	// season labels, or a unit in parentheses. A data row is a label plus
+	// measured values, often with a decimal, and is kept.
+	if documentReceiptAxisLegend(fields) {
+		return true
+	}
+	if documentReceiptLabeledRow(fields) || documentReceiptHasMeasuredValues(fields) {
 		return false
 	}
 	if pipes >= 3 {
 		return true
 	}
 	return documentReceiptMostlyTicks(fields)
+}
+
+func documentReceiptAxisLegend(fields []string) bool {
+	if len(fields) < 3 {
+		return false
+	}
+	var ints []int
+	axis, measurements := 0, 0
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		switch {
+		case documentReceiptUnitParen(field), documentReceiptMonthLabel(field), documentReceiptSeasonLabel(field):
+			axis++
+		case documentReceiptPureInteger(field):
+			n, _ := strconv.Atoi(strings.TrimLeft(strings.TrimSpace(field), "+"))
+			ints = append(ints, n)
+		case documentReceiptDecimalValue(field):
+			measurements++
+		}
+	}
+	if documentReceiptMonotonicScale(ints) {
+		axis += len(ints)
+	} else {
+		measurements += len(ints)
+	}
+	if measurements >= 2 && measurements >= axis {
+		return false
+	}
+	return axis*2 > len(fields) && measurements < 2
+}
+
+var (
+	documentReceiptSeasonPattern  = regexp.MustCompile(`^(\d{2,4})/(\d{2})$`)
+	documentReceiptMonthPattern   = regexp.MustCompile(`^(\d{1,2})月$`)
+	documentReceiptUnitPattern    = regexp.MustCompile(`^[（(][^0-9|｜]{0,12}[)）]$`)
+	documentReceiptIntegerPattern = regexp.MustCompile(`^[+-]?\d+$`)
+)
+
+func documentReceiptUnitParen(field string) bool {
+	return documentReceiptUnitPattern.MatchString(strings.TrimSpace(field))
+}
+
+func documentReceiptMonthLabel(field string) bool {
+	match := documentReceiptMonthPattern.FindStringSubmatch(strings.TrimSpace(field))
+	if match == nil {
+		return false
+	}
+	month, _ := strconv.Atoi(match[1])
+	return month >= 1 && month <= 12
+}
+
+func documentReceiptSeasonLabel(field string) bool {
+	return documentReceiptSeasonPattern.MatchString(strings.TrimSpace(field))
+}
+
+func documentReceiptPureInteger(field string) bool {
+	return documentReceiptIntegerPattern.MatchString(strings.TrimSpace(field))
+}
+
+func documentReceiptDecimalValue(field string) bool {
+	field = strings.Trim(strings.TrimSpace(field), " *`")
+	if field == "" || documentReceiptSeasonLabel(field) || documentReceiptPureInteger(field) {
+		return false
+	}
+	if !strings.ContainsAny(field, ".．") {
+		return false
+	}
+	number := proseNumber.FindString(strings.ReplaceAll(field, "．", "."))
+	if number == "" || !strings.Contains(number, ".") {
+		return false
+	}
+	rest := strings.Trim(strings.Replace(field, number, "", 1), " *`%％")
+	return utf8.RuneCountInString(rest) <= 6
+}
+
+func documentReceiptMonotonicScale(values []int) bool {
+	if len(values) < 3 {
+		return false
+	}
+	up, down := true, true
+	for i := 1; i < len(values); i++ {
+		switch {
+		case values[i] > values[i-1]:
+			down = false
+		case values[i] < values[i-1]:
+			up = false
+		default:
+			return false
+		}
+	}
+	return up || down
+}
+
+func documentReceiptHasMeasuredValues(fields []string) bool {
+	measured := 0
+	for _, field := range fields {
+		if documentReceiptDecimalValue(strings.TrimSpace(field)) {
+			measured++
+		}
+	}
+	return measured >= 2
 }
 
 func documentReceiptLabeledRow(fields []string) bool {
