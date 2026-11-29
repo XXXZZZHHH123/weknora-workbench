@@ -55,6 +55,7 @@ func TestAf9TerminalKeepsUncheckedDraftInsteadOfReceiptDump(t *testing.T) {
 func TestAf9DocumentReceiptSkipsAxisAndAssetLines(t *testing.T) {
 	read := af9PageRead("Field notes", 3, strings.Join([]string{
 		"截至该周库存为 41.2。",
+		"期末库存 | 217.2 | 331.2",
 		"0 | 10 | 20 | 30 | 40 | 9月 | 10月 | 11月",
 		"来源：第3页 · folder/media/image12.emf（缓存预览）。",
 		"第3页原图文字 · folder/media/image12.emf（缓存文本记录，刻度不是观察值）：",
@@ -68,6 +69,7 @@ func TestAf9DocumentReceiptSkipsAxisAndAssetLines(t *testing.T) {
 	}
 	text := joined.String()
 	require.Contains(t, text, "41.2")
+	require.Contains(t, text, "331.2")
 	require.NotContains(t, text, "folder/media")
 	require.NotContains(t, text, "0 | 10 | 20")
 	require.NotContains(t, text, "缓存文本记录")
@@ -93,13 +95,13 @@ func TestAf9InterruptedReceiptStaysShortWithoutADraft(t *testing.T) {
 	}
 	answer := RenderInterruptedEvidence(ctx, receipts, func(InterruptedSource) bool { return true }, false, InterruptedProgress{Known: true})
 	require.LessOrEqual(t, utf8.RuneCountInString(answer), 1500)
-	require.Contains(t, answer, "已读到的内容包括")
+	require.Contains(t, answer, "记载的读数为")
 	require.LessOrEqual(t, strings.Count(answer, "“"), terminalReceiptPassageLimit)
 	require.NotContains(t, answer, "查证未完成")
 
 	t.Setenv("WEKNORA_AGENT_TERMINAL_READ_RECEIPTS_ANSWER", "false")
 	older := RenderInterruptedEvidence(ctx, receipts, func(InterruptedSource) bool { return true }, false, InterruptedProgress{Known: true})
-	require.NotContains(t, older, "已读到的内容包括")
+	require.NotContains(t, older, "记载的读数为")
 	require.NotContains(t, older, "读数 ")
 	require.Contains(t, older, "查证未完成")
 }
@@ -123,6 +125,62 @@ func newAf9ReceiptEngine(t *testing.T) (*AgentEngine, *types.AgentState) {
 		af9PageRead("Field notes", 3, strings.Join(lines, "\n")),
 	}}}}
 	return e, state
+}
+
+func TestAf9bShortDraftOutranksFewExcerptsAndEmptyFilter(t *testing.T) {
+	configureTerminalReadReceiptTest(t, "true")
+	ctx := context.WithValue(t.Context(), types.LanguageContextKey, "zh-CN")
+	const draft = "本周净销售已经回落，但仍高于去年同期。"
+	delivery := terminalCoverageDelivery{
+		chinese: true, substantive: true, finalRead: true,
+		requested: []taskCoverageTarget{{StructuredTaskGoal: &StructuredTaskGoal{
+			Metric: "净销售", SourceTime: "observed_period", Required: []string{"scoped_value"},
+		}}},
+	}
+	baseline := terminalCoveragePublication{answer: "本轮未读到原始记录。", partial: true, notice: "本轮未读到原始记录。"}
+
+	e, state := newAf9ReceiptEngine(t)
+	state.RoundSteps[0].ToolCalls[0] = af9PageRead("Field notes", 2, "净销售 | 12.4 | 万吨\n其他项目 | 3.1 | 万吨")
+	e.turnReview.Query = "净销售现在是多少？"
+	e.turnReview.Last = candidateDecision{Candidate: draft, Disposition: candidateRevise, ReasonCode: "answer_evidence_missing"}
+	kept := e.terminalReadReceiptPublication(ctx, state, delivery, baseline, terminalAnswerEvidence)
+	require.Contains(t, kept.answer, draft)
+	require.LessOrEqual(t, strings.Count(kept.answer, "“"), 1)
+
+	e.turnReview.Last = candidateDecision{Candidate: draft, Disposition: candidateRevise, ReasonCode: "answer_evidence_missing"}
+	state.RoundSteps[0].ToolCalls[0] = af9PageRead("Field notes", 2, strings.Join([]string{
+		"0 | 10 | 20 | 30 | 40 | 9月 | 10月 | 11月",
+		"来源：第2页 · folder/media/image3.emf（缓存预览）。",
+	}, "\n"))
+	emptied := e.terminalReadReceiptPublication(ctx, state, delivery, baseline, terminalAnswerEvidence)
+	require.Contains(t, emptied.answer, draft)
+	require.NotEqual(t, "", strings.TrimSpace(emptied.answer))
+	require.NotContains(t, emptied.answer, "folder/media")
+	require.NotContains(t, emptied.answer, "0 | 10 | 20")
+}
+
+func TestAf9bSubjectOverlapOutranksGenericNumbersAndLengthIncludesMatches(t *testing.T) {
+	question := "净销售现在是多少？"
+	targets := []taskCoverageTarget{{StructuredTaskGoal: &StructuredTaskGoal{Metric: "净销售"}}}
+	net := coverageEvidence{Metric: "净销售", ReportedValue: "12.4", Raw: "净销售 | 12.4 | 万吨", SourceTitle: "Notes", Page: 2}
+	other := coverageEvidence{Metric: "其他项目", ReportedValue: "88.1", Raw: "其他项目 | 88.1 | 万吨", SourceTitle: "Notes", Page: 8}
+	require.Greater(t, terminalPassageScore(question, targets, nil, net), terminalPassageScore(question, targets, nil, other))
+
+	var passages []coverageEvidence
+	for i := 0; i < 8; i++ {
+		passages = append(passages, coverageEvidence{
+			Metric: "净销售", ReportedValue: fmt.Sprintf("%d.4", 20+i),
+			Raw: fmt.Sprintf("净销售 | %d.4 | 单位", 20+i), SourceTitle: "Notes", Page: i + 1,
+		})
+	}
+	focused := terminalFocusDocumentPassages(question, targets, nil, passages)
+	require.NotEmpty(t, focused)
+	require.LessOrEqual(t, len(focused), terminalReceiptPassageLimit)
+	runes := 0
+	for _, item := range focused {
+		runes += utf8.RuneCountInString(terminalReceiptExcerpt(fmt.Sprint(item.Raw)))
+	}
+	require.LessOrEqual(t, runes, terminalReceiptPassageRunes+terminalReceiptExcerptRunes)
 }
 
 func af9PageRead(title string, page int, content string) types.ToolCall {

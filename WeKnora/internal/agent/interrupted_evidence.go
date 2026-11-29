@@ -487,7 +487,7 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 		}
 		d.focusInterruptedReceiptFacts()
 		if len(d.conclusions) == 0 {
-			if sentence := d.receiptPassageConclusion(interruptedPassageEvidence(d.facts)); sentence != "" {
+			if sentence := d.receiptAnswerSentence(interruptedPassageEvidence(d.facts)); sentence != "" {
 				d.conclusions = []string{sentence}
 			}
 		}

@@ -216,15 +216,72 @@ var documentReceiptAssetPath = regexp.MustCompile(`(?:^|[\s·:：,，;；()（�
 
 func documentReceiptSeparatorDump(text string) bool {
 	pipes := strings.Count(text, "|") + strings.Count(text, "｜")
+	var fields []string
+	if pipes >= 2 {
+		fields = strings.FieldsFunc(text, func(r rune) bool { return r == '|' || r == '｜' || r == '\t' })
+	} else {
+		fields = strings.Fields(text)
+		if len(fields) < 8 {
+			return false
+		}
+	}
+	fields = slices.DeleteFunc(fields, func(field string) bool { return strings.TrimSpace(field) == "" })
+	if len(fields) < 2 {
+		return false
+	}
+	// A labeled measurement stays even when the row uses several separators.
+	// Only a tick grid or a separator line without a value is noise.
+	if documentReceiptLabeledRow(fields) {
+		return false
+	}
 	if pipes >= 3 {
 		return true
 	}
-	split := strings.FieldsFunc(text, func(r rune) bool { return r == '|' || r == '｜' || r == '\t' })
-	if pipes >= 2 && len(split) >= 4 && documentReceiptMostlyTicks(split) {
+	return documentReceiptMostlyTicks(fields)
+}
+
+func documentReceiptLabeledRow(fields []string) bool {
+	label, value := false, false
+	for _, field := range fields {
+		field = strings.TrimSpace(field)
+		if documentReceiptValueField(field) {
+			value = true
+			continue
+		}
+		if documentReceiptLabelField(field) {
+			label = true
+		}
+	}
+	return label && value
+}
+
+func documentReceiptValueField(field string) bool {
+	field = strings.Trim(field, " *`")
+	if field == "" {
+		return false
+	}
+	if documentTableNumber.MatchString(field) || coverageAnalysisDay(field) {
 		return true
 	}
-	fields := strings.Fields(text)
-	return len(fields) >= 8 && documentReceiptMostlyTicks(fields)
+	number := proseNumber.FindString(field)
+	if number == "" {
+		return false
+	}
+	rest := strings.Trim(strings.Replace(field, number, "", 1), " *`")
+	return rest == "" || utf8.RuneCountInString(rest) <= 4
+}
+
+func documentReceiptLabelField(field string) bool {
+	if documentReceiptTick(field) {
+		return false
+	}
+	letters := 0
+	for _, r := range field {
+		if unicode.IsLetter(r) {
+			letters++
+		}
+	}
+	return letters >= 2
 }
 
 func documentReceiptMostlyTicks(fields []string) bool {
