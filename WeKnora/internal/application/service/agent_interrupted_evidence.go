@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/agent"
@@ -91,6 +92,9 @@ func (s *sessionService) interruptedSourceCurrent(ctx context.Context, targets t
 	if source.ChunkID == "" || s.chunkService == nil {
 		return false
 	}
+	if source.FileHash != "" && !strings.EqualFold(source.FileHash, knowledge.FileHash) {
+		return false
+	}
 	chunk, err := s.chunkService.GetChunkByIDOnly(ctx, source.ChunkID)
 	if err != nil || chunk == nil || chunk.ID != source.ChunkID || chunk.KnowledgeID != knowledge.ID ||
 		chunk.KnowledgeBaseID != kb.ID || chunk.TenantID != owner || !chunk.IsEnabled || chunk.DeletedAt.Valid {
@@ -100,8 +104,42 @@ func (s *sessionService) interruptedSourceCurrent(ctx context.Context, targets t
 		return false
 	}
 	if source.ContentSHA256 != "" {
-		digest := sha256.Sum256([]byte(chunk.Content))
-		return hex.EncodeToString(digest[:]) == source.ContentSHA256
+		text := chunk.Content
+		if source.ContentPrefixBytes > 0 {
+			if source.ContentPrefixBytes > len(text) {
+				return false
+			}
+			text = text[:source.ContentPrefixBytes]
+		}
+		digest := sha256.Sum256([]byte(text))
+		if hex.EncodeToString(digest[:]) != source.ContentSHA256 {
+			return false
+		}
+	}
+	if source.ImageReference != "" {
+		return interruptedImageCurrent(knowledge, chunk, source)
 	}
 	return true
+}
+
+func interruptedImageCurrent(knowledge *types.Knowledge, chunk *types.Chunk, source agent.InterruptedSource) bool {
+	if original, err := types.ParseOriginalMediaReference(source.ImageReference); err == nil {
+		return original.KnowledgeID == knowledge.ID && original.KnowledgeBaseID == knowledge.KnowledgeBaseID &&
+			(len(knowledge.FileHash) != 64 || strings.EqualFold(original.SourceSHA256, knowledge.FileHash)) &&
+			(source.FileHash != "" || source.ContentSHA256 != "" || strings.EqualFold(original.SourceSHA256, knowledge.FileHash))
+	}
+	var images []types.ImageInfo
+	_ = json.Unmarshal([]byte(chunk.ImageInfo), &images)
+	versioned := source.FileHash != "" || source.ContentSHA256 != ""
+	for _, image := range images {
+		if image.URL == source.ImageReference || image.OriginalURL == source.ImageReference {
+			if image.SHA256 != "" && source.ImageSHA256 != "" {
+				return strings.EqualFold(image.SHA256, source.ImageSHA256)
+			}
+			return versioned
+		}
+	}
+	// Older chunks omit an image-byte hash. Their native image identity is
+	// still present in the unchanged, independently checked source chunk.
+	return versioned && strings.Contains(chunk.Content, source.ImageReference)
 }

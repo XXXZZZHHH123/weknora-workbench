@@ -26,14 +26,18 @@ func LegacyInterruptedAnswer(answer string) (deadline, legacy bool) {
 type InterruptedSource struct {
 	KnowledgeBaseID, KnowledgeID, ChunkID, FileHash, SHA256 string
 	ParentChunkID, ContentSHA256                            string
+	ContentPrefixBytes                                      int    `json:",omitempty"`
+	ImageReference, ImageSHA256                             string `json:",omitempty"`
 	Structured                                              bool
 }
 
 type interruptedObservation struct {
-	Source     InterruptedSource
-	Fact       coverageEvidence
-	Comparison string `json:",omitempty"`
-	Key        string
+	Source      InterruptedSource
+	Fact        coverageEvidence
+	Comparison  string `json:",omitempty"`
+	ReadReceipt bool   `json:",omitempty"`
+	Focused     bool   `json:",omitempty"`
+	Key         string
 }
 
 // A report value becomes durable only after the model's selection was checked
@@ -167,6 +171,15 @@ func (e *AgentEngine) checkpointInterruptedEvidence(ctx context.Context, calls [
 		return
 	}
 	var receipts []json.RawMessage
+	var reads []types.ToolCall
+	if terminalReadReceiptsAnswerEnabled() {
+		for _, call := range e.evidenceCompletion.documentReads {
+			if agenttools.IsCurrentDocumentRead(e.toolRegistry, call.Result) {
+				reads = append(reads, call)
+			}
+		}
+		reads = append(reads, calls...)
+	}
 	for _, call := range calls {
 		if call.Result == nil || !call.Result.Success || call.Result.PreflightRejected || call.ID == "" {
 			continue
@@ -181,6 +194,13 @@ func (e *AgentEngine) checkpointInterruptedEvidence(ctx context.Context, calls [
 				item.ChunkID = sourceNavigationString(call.Result.Data, "source_chunk_id")
 				item.ToolCallID = call.ID
 				receipts = appendInterruptedObservation(receipts, interruptedDocumentObservation(item))
+			}
+			if terminalReadReceiptsAnswerEnabled() && agenttools.IsCurrentDocumentRead(e.toolRegistry, call.Result) {
+				for _, reading := range documentReceiptObservations(call, reads) {
+					if e.coverageEvidenceAllowed(ctx, nil, reading.Fact) {
+						receipts = appendInterruptedObservation(receipts, reading)
+					}
+				}
 			}
 			continue
 		}
@@ -213,6 +233,8 @@ func appendInterruptedObservation(receipts []json.RawMessage, receipt interrupte
 	receipt.Fact.Receipts = nil // Its rebound source and cell are the durable witness.
 	if receipt.Fact.Kind == "" && !receipt.Source.Structured {
 		receipt.Key = reviewDigest([]any{receipt.Source, receipt.Fact.Page})
+	} else if receipt.Focused {
+		receipt.Key = reviewDigest([]any{receipt.Source, coverageEvidenceFactKey(receipt.Fact), receipt.Comparison, receipt.Focused})
 	} else {
 		receipt.Key = reviewDigest([]any{receipt.Source, coverageEvidenceFactKey(receipt.Fact), receipt.Comparison})
 	}
@@ -290,6 +312,17 @@ func interruptedStructuredObservations(call types.ToolCall, operation string, ar
 		}
 		receipts = append(receipts, interruptedObservation{Source: identity, Fact: item})
 	}
+	if terminalReadReceiptsAnswerEnabled() {
+		for _, item := range terminalStructuredReceiptEvidence(base, args, data) {
+			if item.KnowledgeID != identity.KnowledgeID || item.KnowledgeBaseID != identity.KnowledgeBaseID ||
+				!terminalStructuredReceiptValue(item) || slices.ContainsFunc(receipts, func(existing interruptedObservation) bool {
+				return coverageEvidenceFactKey(existing.Fact) == coverageEvidenceFactKey(item)
+			}) {
+				continue
+			}
+			receipts = append(receipts, interruptedObservation{Source: identity, Fact: item, ReadReceipt: true})
+		}
+	}
 	return receipts
 }
 
@@ -298,10 +331,12 @@ func interruptedStructuredObservations(call types.ToolCall, operation string, ar
 func InterruptedEvidenceFromSteps(steps []types.AgentStep) []json.RawMessage {
 	var receipts []json.RawMessage
 	var boundDocuments map[string]bool
+	var reads []types.ToolCall
 	for _, step := range steps {
 		if len(step.UserMessagesBefore) > 0 {
 			receipts = nil // A user steer replaced the preceding task's context.
 			boundDocuments = nil
+			reads = nil
 		}
 		for _, call := range step.ToolCalls {
 			if call.Result == nil || !call.Result.Success || call.Result.PreflightRejected || call.ID == "" {
@@ -324,6 +359,12 @@ func InterruptedEvidenceFromSteps(steps []types.AgentStep) []json.RawMessage {
 						SourceTitle: sourceNavigationString(data, "knowledge_title"), KnowledgeBaseID: sourceNavigationString(data, "knowledge_base_id"),
 						ChunkID: sourceNavigationString(data, "source_chunk_id"), Page: page, ToolCallID: call.ID,
 					}))
+				}
+				if terminalReadReceiptsAnswerEnabled() {
+					reads = append(reads, call)
+					for _, reading := range documentReceiptObservations(call, reads) {
+						receipts = appendInterruptedObservation(receipts, reading)
+					}
 				}
 				continue
 			}
@@ -378,11 +419,15 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 	seen := make(map[string]bool)
 	seenCalls := make(map[string]bool)
 	comparisons := make(map[string][]coverageFact)
+	focused := make(map[string]bool)
 	for _, raw := range receipts {
 		var receipt interruptedObservation
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.UseNumber() // Keep the original verified numeric lexeme intact.
 		if decoder.Decode(&receipt) != nil {
+			continue
+		}
+		if receipt.ReadReceipt && !terminalReadReceiptsAnswerEnabled() {
 			continue
 		}
 		// Count persisted checkpoint calls even when the process stopped before
@@ -394,11 +439,15 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 			continue
 		}
 		item := receipt.Fact
+		d.receiptAnswer = d.receiptAnswer || receipt.ReadReceipt
 		if !receipt.Source.Structured && item.ReportedValue == "" {
 			d.readReceipts = append(d.readReceipts, item)
 			continue
 		}
 		key := coverageEvidenceFactKey(item)
+		if receipt.Focused {
+			focused[key] = true
+		}
 		if receipt.Comparison != "" && !slices.ContainsFunc(comparisons[receipt.Comparison], func(fact coverageFact) bool {
 			return coverageEvidenceFactKey(fact.Evidence) == key
 		}) {
@@ -431,6 +480,12 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 		for _, id := range comparisonIDs {
 			d.addComparison(comparisons[id], true)
 		}
+	}
+	if d.receiptAnswer && len(d.facts) > 0 {
+		if len(d.conclusions) == 0 {
+			d.alignInterruptedReceiptReadings(focused)
+		}
+		return sourceCitationTag.ReplaceAllString(d.renderFallback(terminalEmpty), "")
 	}
 	var notes []string
 	unmatchedRead := false
@@ -480,4 +535,53 @@ func RenderInterruptedEvidence(ctx context.Context, receipts []json.RawMessage, 
 		return strings.Join([]string{end, scope, status}, " ")
 	}
 	return strings.Join(append(notes, end), "\n\n")
+}
+
+func (d *terminalCoverageDelivery) alignInterruptedReceiptReadings(focused map[string]bool) {
+	var pairs, located [][2]terminalCoverageFact
+	for _, document := range d.facts {
+		read := document.Evidence
+		if read.Kind != "body" || read.Metric == "" || read.Sheet == "" || read.Date == "" {
+			continue
+		}
+		if _, numeric := coverageComparisonNumber(read); !numeric {
+			continue
+		}
+		for _, structured := range d.facts {
+			book := structured.Evidence
+			if book.Kind != "cell" || book.Sheet != read.Sheet || book.Metric != read.Metric ||
+				comparisonPhysicalSource(read) == comparisonPhysicalSource(book) || !interruptedReceiptSamePeriod(read, book) {
+				continue
+			}
+			pair := [2]terminalCoverageFact{document, structured}
+			pairs = append(pairs, pair)
+			if focused[coverageEvidenceFactKey(read)] {
+				located = append(located, pair)
+			}
+		}
+	}
+	if len(located) != 0 {
+		pairs = located
+	}
+	if len(pairs) != 1 {
+		return
+	}
+	left, right := pairs[0][0], pairs[0][1]
+	d.addComparison([]coverageFact{left.coverageFact, right.coverageFact}, true)
+	d.facts = slices.DeleteFunc(d.facts, func(fact terminalCoverageFact) bool {
+		item := fact.Evidence
+		for _, side := range pairs[0] {
+			peer := side.Evidence
+			if item.Sheet == peer.Sheet && item.Date == peer.Date && comparisonPhysicalSource(item) == comparisonPhysicalSource(peer) {
+				return coverageEvidenceFactKey(item) != coverageEvidenceFactKey(peer)
+			}
+		}
+		return false
+	})
+}
+
+func interruptedReceiptSamePeriod(read, book coverageEvidence) bool {
+	return book.Date == read.Date || book.Date == book.PeriodTo &&
+		(comparisonNativeRowPeriod(read.Date, book.PeriodFrom, book.PeriodTo, "month") ||
+			comparisonNativeRowPeriod(read.Date, book.PeriodFrom, book.PeriodTo, "year"))
 }

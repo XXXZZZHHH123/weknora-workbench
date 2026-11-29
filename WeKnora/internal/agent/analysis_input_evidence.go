@@ -61,7 +61,7 @@ func coverageAnalysisExtrema(item coverageEvidence, input, data map[string]any, 
 
 // The native input summary identifies each extremum over the loaded scope.
 // The model's SQL can return the matching original row among a few sorted rows.
-func coverageAnalysisRowExtrema(item coverageEvidence, input, data map[string]any, contract *structuredresult.Contract) []coverageEvidence {
+func coverageAnalysisRowExtrema(item coverageEvidence, input, data map[string]any, contract *structuredresult.Contract, receiptRead bool) []coverageEvidence {
 	if !contract.Capabilities.ColumnDependenciesVerified || item.Column == "" ||
 		input["observation_coverage_scope"] != "loaded_analysis_inputs_before_user_sql" {
 		return nil
@@ -69,22 +69,36 @@ func coverageAnalysisRowExtrema(item coverageEvidence, input, data map[string]an
 	changes := coverageObject(coverageObject(input["observation_coverage"])["value_changes"])
 	scope := coverageObject(changes["scope"])
 	validCount := input["valid_count"]
-	if scope["complete_filtered_input"] != true || citationInt(validCount) < 1 ||
+	if scope["complete_filtered_input"] != true || citationInt(validCount) < 1 || receiptRead && citationInt(validCount) == 1 ||
 		scope["valid_value_count"] != validCount {
 		return nil
 	}
 	var columns = map[string]int{"date": -1, "value": -1, "source_cell": -1, "date_cell": -1, "series_id": -1}
+	positions := make(map[string][]int)
+	sourceNames := make(map[string][]int)
 	for _, column := range contract.Columns {
 		if column.Operation["kind"] != "column_reference" || len(column.Dependency.SourceColumns) != 1 {
 			continue
 		}
 		name := column.Dependency.SourceColumns[0]
-		if index, needed := columns[name]; needed {
-			if index >= 0 {
-				return nil
+		if _, needed := columns[name]; needed {
+			positions[name] = append(positions[name], column.Index)
+			if receiptRead && coverageContainsString(column.Operation["names"], name) {
+				sourceNames[name] = append(sourceNames[name], column.Index)
 			}
-			columns[name] = column.Index
 		}
+	}
+	for name, indexes := range positions {
+		if len(indexes) > 1 && len(sourceNames[name]) == 1 {
+			// A computed SQL column can retain the same value dependency. Its
+			// alias does not make it the native value column used by the input
+			// summary to authenticate the returned extremum.
+			indexes = sourceNames[name]
+		}
+		if len(indexes) != 1 {
+			return nil
+		}
+		columns[name] = indexes[0]
 	}
 	if columns["date"] < 0 || columns["value"] < 0 || columns["source_cell"] < 0 {
 		return nil

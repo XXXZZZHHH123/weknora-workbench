@@ -41,9 +41,17 @@ func coverageRememberSnapshot(snapshots map[string]string, item coverageEvidence
 	}
 }
 
+type coverageProjectionOptions struct {
+	finalRead, terminalReceipts bool
+}
+
 // Completed steps are the batch ledger for sequential, parallel and resumed
 // execution. Provider tool text cannot enter this projection.
-func (e *AgentEngine) taskCoverageBatch(step types.AgentStep, state *types.AgentState, seen map[string]bool, terminal ...bool) coverageEvidenceBatch {
+func (e *AgentEngine) taskCoverageBatch(step types.AgentStep, state *types.AgentState, seen map[string]bool, projection ...coverageProjectionOptions) coverageEvidenceBatch {
+	var options coverageProjectionOptions
+	if len(projection) != 0 {
+		options = projection[0]
+	}
 	var batch coverageEvidenceBatch
 	for _, call := range step.ToolCalls {
 		if call.Result == nil || call.ID == "" {
@@ -135,7 +143,7 @@ func (e *AgentEngine) taskCoverageBatch(step types.AgentStep, state *types.Agent
 		case "knowledge":
 			batch.Evidence = append(batch.Evidence, e.coverageDocumentEvidence(call, base, data)...)
 		case "structured":
-			finalRead := len(terminal) != 0 && terminal[0]
+			finalRead := options.finalRead
 			if finalRead && operation == "analyze_table" {
 				finalRead = slices.ContainsFunc(e.evidenceCompletionTargets(), func(target taskCoverageTarget) bool {
 					from, to, _ := coverageTargetDateRange(target)
@@ -143,7 +151,12 @@ func (e *AgentEngine) taskCoverageBatch(step types.AgentStep, state *types.Agent
 						from == sourceNavigationString(args, "start_date") && to == sourceNavigationString(args, "end_date")
 				})
 			}
-			bases := coverageStructuredEvidence(base, args, data, operation == "analyze_table", finalRead)
+			var bases []coverageEvidence
+			if options.terminalReceipts {
+				bases = terminalStructuredReceiptEvidence(base, args, data)
+			} else {
+				bases = coverageStructuredEvidence(base, args, data, operation == "analyze_table", coverageProjectionOptions{finalRead: finalRead})
+			}
 			citations := e.coverageCallCitations(call, id)
 			for _, item := range bases {
 				if e.coverageScopeAllows(item.KnowledgeBaseID, "") {
@@ -176,12 +189,12 @@ func (e *AgentEngine) taskCoverageBatch(step types.AgentStep, state *types.Agent
 // Reproject native executions at a delivery boundary, where the latest
 // snapshot and actual current payload must agree. Incremental turn state may
 // have observed the earlier version of a result.
-func (e *AgentEngine) projectCurrentTaskCoverage(state *types.AgentState, startStep int, record coverageRecord, terminal ...bool) (coverageRecord, []coverageAttempt) {
+func (e *AgentEngine) projectCurrentTaskCoverage(state *types.AgentState, startStep int, record coverageRecord, projection ...coverageProjectionOptions) (coverageRecord, []coverageAttempt) {
 	record.Snapshots = make(map[string]string)
 	var attempts []coverageAttempt
 	seen := make(map[string]bool)
 	for _, step := range state.RoundSteps[min(startStep, len(state.RoundSteps)):] {
-		batch := e.taskCoverageBatch(step, state, seen, terminal...)
+		batch := e.taskCoverageBatch(step, state, seen, projection...)
 		attempts = append(attempts, batch.Attempts...)
 		for _, item := range batch.Evidence {
 			item.Revision, item.AuthScope = record.Revision, record.AuthScope
@@ -237,20 +250,24 @@ func (e *AgentEngine) coverageScopeAllows(kb, source string) bool {
 		agenttools.SearchTargetsIncludeSource(e.config.SearchTargets, kb, source)
 }
 
-func coverageStructuredEvidence(base coverageEvidence, args, data map[string]any, includeAnalysisEndpoints bool, terminal ...bool) []coverageEvidence {
+func coverageStructuredEvidence(base coverageEvidence, args, data map[string]any, includeAnalysisEndpoints bool, projection ...coverageProjectionOptions) []coverageEvidence {
 	base, contract, ok := coverageStructuredResultIdentity(base, args, data)
 	if !ok {
 		return nil
+	}
+	var options coverageProjectionOptions
+	if len(projection) != 0 {
+		options = projection[0]
 	}
 	switch base.Operation {
 	case "list_datasets", "list_series", "list_pdf_tables", "list_charts":
 		return coverageStructuredDirectory(base, data)
 	case "query_series":
-		return coverageSeriesEvidence(base, args, data, contract, terminal...)
+		return coverageSeriesEvidence(base, args, data, contract, options.finalRead)
 	case "analyze_table":
-		return coverageAnalysisEvidence(base, args, data, contract, includeAnalysisEndpoints, terminal...)
+		return coverageAnalysisEvidence(base, args, data, contract, includeAnalysisEndpoints, options)
 	case "inspect_source":
-		return coverageInspectionEvidence(base, args, data, terminal...)
+		return coverageInspectionEvidence(base, args, data, options.finalRead)
 	case "read_pdf_table":
 		return coveragePDFEvidence(base, args, data, contract)
 	case "query_pdf_table":
@@ -698,7 +715,7 @@ func coverageSeriesEvidence(base coverageEvidence, args, data map[string]any, co
 	return result
 }
 
-func coverageAnalysisEvidence(base coverageEvidence, args, data map[string]any, contract *structuredresult.Contract, includeEndpoints bool, terminal ...bool) []coverageEvidence {
+func coverageAnalysisEvidence(base coverageEvidence, args, data map[string]any, contract *structuredresult.Contract, includeEndpoints bool, options coverageProjectionOptions) []coverageEvidence {
 	if !base.Bound || base.Status != "ok" || data["input_complete"] != true || contract == nil ||
 		contract.Execution.InputScope != "loaded_inputs_before_user_sql" {
 		return nil
@@ -747,8 +764,8 @@ func coverageAnalysisEvidence(base coverageEvidence, args, data map[string]any, 
 		if relaxedTerminalEvidenceEnabled() && includeEndpoints && len(ids) == 1 {
 			result = append(result, coverageAnalysisExtrema(item, input, data, contract, path)...)
 		}
-		if len(terminal) != 0 && terminal[0] && includeEndpoints && len(ids) == 1 {
-			result = append(result, coverageAnalysisRowExtrema(item, input, data, contract)...)
+		if options.finalRead && includeEndpoints && len(ids) == 1 {
+			result = append(result, coverageAnalysisRowExtrema(item, input, data, contract, options.terminalReceipts)...)
 		}
 		endpoint := coverageLastValid(item, args, nil, series, input, scope, path+"/coverage", contract)
 		if endpoint.LastValidStatus != "" && (args["sql"] != data["sql"] ||

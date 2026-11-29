@@ -29,6 +29,11 @@ func substantiveFinalAnswerEnabled() bool {
 	return finalReadAnswerEnabled() && (err != nil || enabled)
 }
 
+func terminalReadReceiptsAnswerEnabled() bool {
+	enabled, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("WEKNORA_AGENT_TERMINAL_READ_RECEIPTS_ANSWER")))
+	return substantiveFinalAnswerEnabled() && (err != nil || enabled)
+}
+
 func scopedReadRecoveryEnabled() bool {
 	enabled, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("WEKNORA_AGENT_SCOPED_READ_RECOVERY")))
 	return finalReadAnswerEnabled() && (err != nil || enabled)

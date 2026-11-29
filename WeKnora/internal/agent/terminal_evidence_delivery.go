@@ -38,6 +38,7 @@ type terminalCoverageDelivery struct {
 	substantive      bool
 	lastValidPending bool
 	attemptCount     int
+	receiptAnswer    bool
 }
 
 type terminalCoveragePublication struct {
@@ -55,6 +56,7 @@ type terminalReadDraft struct {
 type terminalCoverageOptions struct {
 	finalRead            bool
 	useDirectoryIdentity bool
+	readReceipts         bool
 }
 
 type finalReadPublication struct {
@@ -122,7 +124,9 @@ func (e *AgentEngine) projectTerminalCoverage(ctx context.Context, state *types.
 	if state == nil || e.toolRegistry == nil {
 		return record, nil
 	}
-	record, attempts := e.projectCurrentTaskCoverage(state, e.turnReview.TerminalStartStep, record, options.finalRead)
+	record, attempts := e.projectCurrentTaskCoverage(state, e.turnReview.TerminalStartStep, record, coverageProjectionOptions{
+		finalRead: options.finalRead, terminalReceipts: options.readReceipts,
+	})
 	// Compute the current workbook relationship on the intact projection.
 	// Deleting first would lose the receipt needed to verify some endpoints.
 	var current []coverageEvidence
@@ -218,6 +222,11 @@ func (e *AgentEngine) terminalCoveragePublication(ctx context.Context, state *ty
 		len(delivery.requested) == 1 && len(delivery.conclusions) > 0 && len(delivery.missing) == 0 {
 		result.complete = true
 	}
+	if failure != terminalNoFailure {
+		if receipts := e.terminalReadReceiptPublication(ctx, state, delivery, result, failure); receipts.answer != "" {
+			result = receipts
+		}
+	}
 	if result.answer == "" && types.VerifiedPublicationEnabled() && e.evidenceCompletionEligible() &&
 		e.standardTextDelivery(state) && !delivery.relaxed && failure != terminalInterrupted && failure != terminalSourceChanged {
 		if answer := delivery.verifiedSourceStatus(); answer != "" {
@@ -312,6 +321,12 @@ func (e *AgentEngine) selectFinalReadPublication(ctx context.Context, state *typ
 		}
 	}
 	result := delivery.renderPublication(failure)
+	result.complete = result.answer != "" && len(delivery.conclusions) > 0 && len(delivery.missing) == 0 && !lastValidPending
+	if failure != terminalNoFailure || partialDraft && !retainsReading {
+		if receipts := e.terminalReadReceiptPublication(ctx, state, delivery, result, failure); receipts.answer != "" {
+			result = receipts
+		}
+	}
 	if result.answer != "" {
 		if appendToDraft {
 			if draft := delivery.withoutGeneratedGap(answer); draft != "" {
@@ -321,7 +336,6 @@ func (e *AgentEngine) selectFinalReadPublication(ctx context.Context, state *typ
 		if failure != terminalSourceChanged {
 			result.answer = e.retainReadSupplement(ctx, state, result.answer)
 		}
-		result.complete = len(delivery.conclusions) > 0 && len(delivery.missing) == 0 && !lastValidPending
 		return finalReadPublication{result, true, lastValidPending}
 	}
 	keepDraft = keepDraft && (retainsReading || !partialDraft || e.candidateApprovalCurrent(answer, state))
@@ -336,6 +350,11 @@ func (e *AgentEngine) selectFinalReadPublication(ctx context.Context, state *typ
 				return finalReadPublication{terminalCoveragePublication{answer: retained}, true, lastValidPending}
 			}
 			return finalReadPublication{lastValidPending: lastValidPending}
+		}
+	}
+	if failure == terminalNoFailure && !partialDraft {
+		if receipts := e.terminalReadReceiptPublication(ctx, state, delivery, result, failure); receipts.answer != "" {
+			return finalReadPublication{receipts, true, lastValidPending}
 		}
 	}
 	notice := delivery.finalReadStatus(failure)
@@ -1626,6 +1645,9 @@ func (d terminalCoverageDelivery) receiptFinding(item coverageEvidence, citedPas
 	}
 	period := terminalEvidenceText(firstNonEmptyAgent(item.Date, terminalCoveragePeriod(item.PeriodFrom, item.PeriodTo, item.Period)))
 	if item.Kind == "body" {
+		if d.receiptAnswer && item.ReportedValue != "" {
+			return d.documentReceiptFinding(item)
+		}
 		location := label
 		if item.Page > 0 {
 			location += fmt.Sprintf(d.text("第 %d 页", " page %d"), item.Page)

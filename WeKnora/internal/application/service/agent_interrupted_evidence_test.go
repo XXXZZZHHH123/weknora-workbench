@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,6 +17,96 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAf8InterruptedDocumentReceiptsUseCurrentFileChunkAndImage(t *testing.T) {
+	for key, value := range map[string]string{
+		"WEKNORA_AGENT_VERIFIED_PUBLICATION":          "true",
+		"WEKNORA_AGENT_RELAXED_TERMINAL_EVIDENCE":     "true",
+		"WEKNORA_AGENT_FINAL_READ_ANSWER":             "true",
+		"WEKNORA_AGENT_SCOPED_READ_RECOVERY":          "true",
+		"WEKNORA_AGENT_SUBSTANTIVE_FINAL_ANSWER":      "true",
+		"WEKNORA_AGENT_GAP_KNOWLEDGE_RECALL":          "false",
+		"WEKNORA_AGENT_EVIDENCE_COMPLETION":           "false",
+		"WEKNORA_AGENT_TERMINAL_READ_RECEIPTS_ANSWER": "true",
+	} {
+		t.Setenv(key, value)
+	}
+	const passage = "Limit: 41.8 units at the point of delivery."
+	ref := "resource://" + strings.Repeat("A", types.ResourceHandleLength)
+	imageSHA256 := fmt.Sprintf("%x", sha256.Sum256([]byte("selected image")))
+	for _, scenario := range []string{"checkpoint", "older persisted steps", "changed file", "changed chunk", "changed image", "unversioned bare resource", "rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			s, _, messages, ctx := collaborationService(t)
+			base := &types.KnowledgeBase{ID: "kb", TenantID: 7}
+			document := &types.Knowledge{ID: "document", KnowledgeBaseID: base.ID, TenantID: base.TenantID,
+				ParseStatus: types.ParseStatusCompleted, FileHash: "file-version"}
+			chunk := &types.Chunk{ID: "chunk", KnowledgeID: document.ID, KnowledgeBaseID: base.ID, TenantID: base.TenantID,
+				IsEnabled: true, Content: passage + "\n\n![Verified selection](" + ref + ")",
+				ImageInfo: fmt.Sprintf(`[{"url":%q}]`, ref)}
+			steps := []types.AgentStep{{ToolCalls: []types.ToolCall{{Name: "read_document", ID: "read", Result: &types.ToolResult{Success: true, Data: map[string]any{
+				"knowledge_id": document.ID, "knowledge_base_id": base.ID, "knowledge_title": "Source file",
+				"offset_space": "physical_page_chunks", "page": 5, "fetched_chunks": 1, "source_chunk_id": chunk.ID, "chunk_ids": []string{chunk.ID},
+				"document": map[string]any{"metadata": map[string]any{"_content_processing_v1": map[string]any{"source_hash": document.FileHash}}},
+				"image_catalog": []map[string]any{{"reference": ref, "knowledge_id": document.ID, "chunk_id": chunk.ID,
+					"page": 5, "page_verified": true, "source_context": passage}},
+				"image_evidence": []map[string]any{{"reference": ref, "knowledge_id": document.ID, "chunk_id": chunk.ID,
+					"page": 5, "read_success": true, "returned_image_index": 0, "sha256": imageSHA256}},
+				"image_descriptions": []string{"- Sample measurement: 51.7"},
+			}}}}}}
+			if scenario == "unversioned bare resource" {
+				data := steps[0].ToolCalls[0].Result.Data
+				delete(data, "document")
+				delete(data, "image_catalog")
+			}
+			s.Bind(&interruptedSessionFixture{service: &sessionService{
+				knowledgeBaseService: interruptionKBs{base: base},
+				knowledgeService:     interruptionKnowledge{docs: map[string]*types.Knowledge{document.ID: document}},
+				chunkService:         interruptionChunks{chunk: chunk},
+			}})
+			s.streams = stream.NewMemoryStreamManager()
+			scope := collaboration.Scope{TenantID: base.TenantID, UserID: "u", SessionID: "parent", ID: "answer"}
+			binding, err := s.Runtime.AcquireParent(ctx, scope)
+			require.NoError(t, err)
+			message := &types.Message{ID: scope.ID, SessionID: scope.SessionID, Role: "assistant", Content: "unpublished",
+				ExecutionContext: types.MessageExecutionContext{KnowledgeBaseIDs: []string{base.ID}, Locale: "en-US"}}
+			if scenario == "older persisted steps" {
+				message.AgentSteps = steps
+			} else {
+				require.NoError(t, binding.RecordParentEvidence(ctx, message.ID, agent.InterruptedEvidenceFromSteps(steps)))
+			}
+			require.NoError(t, messages.UpdateMessage(ctx, message))
+			switch scenario {
+			case "changed file":
+				document.FileHash = "changed"
+			case "changed chunk":
+				chunk.Content = "A different native passage. " + ref
+			case "changed image":
+				chunk.ImageInfo = fmt.Sprintf(`[{"url":%q,"sha256":%q}]`, ref, strings.Repeat("a", 64))
+			case "rollback":
+				t.Setenv("WEKNORA_AGENT_TERMINAL_READ_RECEIPTS_ANSWER", "false")
+			}
+			closing, err := binding.BeginParentFinalization(ctx)
+			require.NoError(t, err)
+			require.NoError(t, s.finishInterruptedParent(ctx, closing))
+			stored, err := messages.GetMessage(ctx, scope.SessionID, scope.ID)
+			require.NoError(t, err)
+			require.True(t, stored.IsCompleted)
+			require.Equal(t, types.MessageRunStateInterrupted, stored.RunState)
+			switch scenario {
+			case "checkpoint", "older persisted steps":
+				require.Contains(t, stored.Content, "41.8")
+				require.Contains(t, stored.Content, "51.7")
+				require.Contains(t, stored.Content, "Source file page 5")
+			case "changed image":
+				require.Contains(t, stored.Content, "41.8")
+				require.NotContains(t, stored.Content, "51.7")
+			default:
+				require.NotContains(t, stored.Content, "41.8")
+				require.NotContains(t, stored.Content, "51.7")
+			}
+		})
+	}
+}
 
 type interruptionKBs struct {
 	interfaces.KnowledgeBaseService
